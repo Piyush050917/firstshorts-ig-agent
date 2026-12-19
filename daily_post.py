@@ -93,7 +93,7 @@ img.save("card.jpg", "JPEG", quality=92)
 # 3. Upload JPEG to Cloudinary to get a public .jpg URL
 with open("card.jpg", "rb") as f:
     up = requests.post(
-        f"[https://api.cloudinary.com/v1_1/](https://api.cloudinary.com/v1_1/){CLOUDINARY_CLOUD}/image/upload",
+        f"https://api.cloudinary.com/v1_1/{CLOUDINARY_CLOUD}/image/upload",
         data={"upload_preset": CLOUDINARY_PRESET},
         files={"file": f},
         timeout=30,
