@@ -61,15 +61,29 @@ prompt = (
     f"- {avoid_list}"
 )
 
-resp = client.models.generate_content(
-    model="gemini-3.8-flash",
-    contents=prompt,
-    config=types.GenerateContentConfig(
-        system_instruction=system_rules,
-        response_mime_type="application/json",
-        temperature=0.9,
-    ),
-)
+MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+resp = None
+last_err = None
+for model_name in MODELS:
+    for attempt in range(2):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_rules,
+                    response_mime_type="application/json",
+                    temperature=0.9,
+                ),
+            )
+            break
+        except Exception as e:
+            last_err = e
+            time.sleep(5 * (attempt + 1))
+    if resp is not None:
+        break
+if resp is None:
+    raise last_err
 raw = resp.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 post = json.loads(raw)
 
