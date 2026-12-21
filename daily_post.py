@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import time
 import requests
 from google import genai
@@ -13,8 +14,33 @@ CLOUDINARY_CLOUD = os.environ["CLOUDINARY_CLOUD"]
 CLOUDINARY_PRESET = os.environ["CLOUDINARY_PRESET"]
 GRAPH_BASE = "https://graph.facebook.com/v27.0"
 IG_HEADERS = {"Authorization": f"Bearer {IG_ACCESS_TOKEN}"}
+HISTORY_FILE = "posted_history.json"
 
-# 1. Draft a FirstShorts card + caption using Gemini 3.8 Flash (free tier)
+# 1. Load previously posted headlines so topics never repeat
+if os.path.exists(HISTORY_FILE):
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            posted_history = json.load(f)
+    except json.JSONDecodeError:
+        posted_history = []
+else:
+    posted_history = []
+
+# Rotate across fresh categories each run
+CATEGORIES = [
+    "Artificial Intelligence & Future Tech",
+    "Indian Stock Market & Personal Finance Basics",
+    "Cybersecurity & Online Scam Protection",
+    "Space, Science & Green Energy",
+    "EVs, Automobiles & Smart Mobility",
+    "World Geopolitics & Global Trade",
+    "Digital Payments, UPI & Fintech in India",
+    "Productivity, Career & Learning Tools",
+]
+chosen_category = random.choice(CATEGORIES)
+avoid_list = "\n- ".join(posted_history[-40:]) if posted_history else "None yet"
+
+# 2. Draft a fresh FirstShorts card + caption using Gemini 3.8 Flash
 client = genai.Client(
     api_key=GEMINI_API_KEY,
     http_options=types.HttpOptions(api_version="v1beta"),
@@ -29,8 +55,10 @@ system_rules = (
     "plus 8 relevant hashtags)."
 )
 prompt = (
-    "Create 1 concise evergreen explainer post on AI, technology, or finance "
-    "basics useful for Indian readers today."
+    f"Create 1 fresh, specific explainer post for Indian readers about: {chosen_category}.\n"
+    "Strictly pick a NEW topic. Do NOT write about CIBIL scores or repeat any of these "
+    "already-posted headlines:\n"
+    f"- {avoid_list}"
 )
 
 resp = client.models.generate_content(
@@ -39,12 +67,13 @@ resp = client.models.generate_content(
     config=types.GenerateContentConfig(
         system_instruction=system_rules,
         response_mime_type="application/json",
+        temperature=0.9,
     ),
 )
 raw = resp.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 post = json.loads(raw)
 
-# 2. Render a 1080x1350 (4:5) JPEG card
+# 3. Render a 1080x1350 (4:5) JPEG card
 img = Image.new("RGB", (1080, 1350), color=(15, 23, 42))
 draw = ImageDraw.Draw(img)
 try:
@@ -90,10 +119,10 @@ draw.text(
 )
 img.save("card.jpg", "JPEG", quality=92)
 
-# 3. Upload JPEG to Cloudinary to get a public .jpg URL
+# 4. Upload JPEG to Cloudinary to get a public .jpg URL
 with open("card.jpg", "rb") as f:
     up = requests.post(
-        f"https://api.cloudinary.com/v1_1/{CLOUDINARY_CLOUD}/image/upload",
+        f"[https://api.cloudinary.com/v1_1/](https://api.cloudinary.com/v1_1/){CLOUDINARY_CLOUD}/image/upload",
         data={"upload_preset": CLOUDINARY_PRESET},
         files={"file": f},
         timeout=30,
@@ -101,7 +130,7 @@ with open("card.jpg", "rb") as f:
 up.raise_for_status()
 image_url = up.json()["secure_url"].rsplit(".", 1)[0] + ".jpg"
 
-# 4. Create Instagram media container
+# 5. Create Instagram media container
 c_resp = requests.post(
     f"{GRAPH_BASE}/{IG_USER_ID}/media",
     headers=IG_HEADERS,
@@ -111,7 +140,7 @@ c_resp = requests.post(
 c_resp.raise_for_status()
 creation_id = c_resp.json()["id"]
 
-# 5. Wait until Meta finishes processing the container
+# 6. Wait until Meta finishes processing the container
 status = None
 for _ in range(6):
     time.sleep(5)
@@ -132,7 +161,7 @@ if status == "PUBLISHED":
 if status != "FINISHED":
     raise RuntimeError(f"Container not ready (status={status})")
 
-# 6. Publish to @firstshorts
+# 7. Publish to @firstshorts
 p_resp = requests.post(
     f"{GRAPH_BASE}/{IG_USER_ID}/media_publish",
     headers=IG_HEADERS,
@@ -141,3 +170,9 @@ p_resp = requests.post(
 )
 p_resp.raise_for_status()
 print("Published Instagram Media ID:", p_resp.json().get("id"))
+print("Headline posted:", post["headline"])
+
+# 8. Save headline to posted_history.json so it won't be repeated
+posted_history.append(post["headline"])
+with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+    json.dump(posted_history, f, indent=2, ensure_ascii=False)
