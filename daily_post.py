@@ -61,7 +61,7 @@ prompt = (
     f"- {avoid_list}"
 )
 
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 resp = None
 last_err = None
 for model_name in MODELS:
