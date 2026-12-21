@@ -31,10 +31,11 @@ CATEGORIES = [
 ]
 
 MODEL_CANDIDATES = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
 ]
-
 
 def load_history(path: str = HISTORY_FILE) -> list[str]:
     if not os.path.exists(path):
@@ -122,16 +123,15 @@ def generate_post_payload(history: list[str]) -> dict:
         for attempt in range(2):
             try:
                 print(f"Generating with {model_name} (attempt {attempt + 1})...")
-                resp = client.models.generate_content(
+                interaction = client.interactions.create(
                     model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_rules,
-                        response_mime_type="application/json",
-                        temperature=0.9,
-                    ),
+                    input=prompt,
+                    system_instruction=system_rules,
+                    generation_config={
+                        "temperature": 0.9,
+                    },
                 )
-                raw = (resp.text or "").strip()
+                raw = (interaction.output_text or "").strip()
                 raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
                 payload = json.loads(raw)
                 headline = str(payload.get("headline", "")).strip()
