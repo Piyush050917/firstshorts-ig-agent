@@ -1,282 +1,582 @@
 import json
 import os
-import random
+import re
+import sys
 import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
 import requests
 from google import genai
-from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel, Field
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-IG_USER_ID = os.environ["IG_USER_ID"]
-IG_ACCESS_TOKEN = os.environ["IG_ACCESS_TOKEN"]
-CLOUDINARY_CLOUD = os.environ["CLOUDINARY_CLOUD"]
-CLOUDINARY_PRESET = os.environ["CLOUDINARY_PRESET"]
-
-GRAPH_BASE = "https://graph.facebook.com/v27.0"
-IG_HEADERS = {"Authorization": f"Bearer {IG_ACCESS_TOKEN}"}
-
-HISTORY_FILE = "posted_history.json"
-MAX_HISTORY = 60
-
-CATEGORIES = [
-    "Economy & Markets",
-    "Tech & AI",
-    "Policy & Governance",
-    "Science & Space",
-    "Business & Startups",
-    "Global Affairs",
-    "Personal Finance & Tax",
-    "Infrastructure & Energy",
-]
-
-MODEL_CANDIDATES = [
+MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 ]
 
-def load_history(path: str = HISTORY_FILE) -> list[str]:
-    if not os.path.exists(path):
+MAX_RETRIES_PER_MODEL = 2
+RETRY_SLEEP_SECONDS = 4
+HISTORY_FILE = Path("posted_history.json")
+MAX_HISTORY = 60
+CARD_PATH = Path("card.jpg")
+
+BOLD_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+REGULAR_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+CAPTION_CTA = "Read 70-word updates in 5 languages at firstshorts.in (link in bio)"
+GRAPH_API_VERSION = "v27.0"
+INSTAGRAM_PUBLISH_WAIT_SECONDS = 8
+
+CARD_WIDTH = 1080
+CARD_HEIGHT = 1350
+
+POST_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "headline": {
+            "type": "string",
+            "description": "Punchy news headline, strictly maximum 10 words.",
+        },
+        "summary": {
+            "type": "string",
+            "description": "Crisp factual English news summary, strictly 55 to 70 words.",
+        },
+        "caption": {
+            "type": "string",
+            "description": (
+                "Engaging Instagram caption ending with the exact CTA line followed by "
+                "8 relevant hashtags."
+            ),
+        },
+    },
+    "required": ["headline", "summary", "caption"],
+}
+
+
+class PostPayload(BaseModel):
+    headline: str = Field(min_length=3)
+    summary: str = Field(min_length=20)
+    caption: str = Field(min_length=20)
+
+
+def get_required_env() -> dict[str, str]:
+    keys = [
+        "GEMINI_API_KEY",
+        "IG_USER_ID",
+        "IG_ACCESS_TOKEN",
+        "CLOUDINARY_CLOUD",
+        "CLOUDINARY_PRESET",
+    ]
+    env = {key: os.getenv(key, "").strip() for key in keys}
+    missing = [key for key, value in env.items() if not value]
+    if missing:
+        raise EnvironmentError(f"Missing required environment variables: {', '.join(missing)}")
+    return env
+
+
+def normalize_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def count_words(text: str) -> int:
+    return len(re.findall(r"\S+", (text or "").strip()))
+
+
+def contains_blocked_term(*texts: str) -> bool:
+    return any("cibil" in (t or "").lower() for t in texts)
+
+
+def load_history() -> list[str]:
+    if not HISTORY_FILE.exists():
         return []
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            return [str(x).strip() for x in data if str(x).strip()]
+            return [str(item).strip() for item in data if str(item).strip()][-MAX_HISTORY:]
+        if isinstance(data, dict) and isinstance(data.get("headlines"), list):
+            return [
+                str(item).strip() for item in data["headlines"] if str(item).strip()
+            ][-MAX_HISTORY:]
     except Exception as exc:
-        print(f"Warning: could not read {path}: {exc}")
+        print(f"[history] Failed to read {HISTORY_FILE}: {exc}. Starting fresh.")
     return []
 
 
-def save_history(path: str, headlines: list[str]) -> None:
-    trimmed = headlines[-MAX_HISTORY:]
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(trimmed, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+def save_history(history: list[str], new_headline: str) -> None:
+    cleaned = [item.strip() for item in history if item.strip()]
+    cleaned.append(new_headline.strip())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in reversed(cleaned):
+        key = normalize_text(item)
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    deduped.reverse()
+    HISTORY_FILE.write_text(
+        json.dumps(deduped[-MAX_HISTORY:], indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
 
-def is_cibil_or_duplicate(headline: str, history: list[str]) -> bool:
-    norm = " ".join(headline.lower().split())
-    if "cibil" in norm:
-        return True
-    for old in history:
-        old_norm = " ".join(old.lower().split())
-        if norm == old_norm or (len(norm) > 18 and (norm in old_norm or old_norm in norm)):
-            return True
-    return False
+def extract_interaction_text(interaction: Any) -> str:
+    output_text = getattr(interaction, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
+
+    chunks: list[str] = []
+    for step in getattr(interaction, "steps", None) or []:
+        if getattr(step, "type", None) == "model_output":
+            for block in getattr(step, "content", None) or []:
+                if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+                    chunks.append(block.text)
+    return "\n".join(chunks).strip()
 
 
-def pick_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size=size)
-    return ImageFont.load_default()
+def parse_post_payload(raw_text: str) -> PostPayload:
+    cleaned = (raw_text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", cleaned)
+        if not match:
+            raise ValueError(f"Model output did not contain valid JSON: {cleaned[:300]}")
+        parsed = json.loads(match.group(0))
+
+    return PostPayload.model_validate(parsed)
 
 
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+def normalize_caption(caption: str) -> str:
+    text = (caption or "").strip()
+    hashtags = re.findall(r"#[A-Za-z0-9_]+", text)
+    if CAPTION_CTA.lower() not in text.lower():
+        body = re.sub(r"(?:#[A-Za-z0-9_]+\s*)+$", "", text).strip()
+        if not hashtags:
+            hashtags = [
+                "#FirstShorts",
+                "#IndiaNews",
+                "#WorldNews",
+                "#DailyBrief",
+                "#BreakingNews",
+                "#CurrentAffairs",
+                "#NewsInBrief",
+                "#FactsFirst",
+            ]
+        hashtags = hashtags[:8]
+        while len(hashtags) < 8:
+            defaults = [
+                "#FirstShorts",
+                "#IndiaNews",
+                "#WorldNews",
+                "#DailyBrief",
+                "#NewsUpdate",
+                "#CurrentAffairs",
+                "#NewsInBrief",
+                "#FactsFirst",
+            ]
+            for tag in defaults:
+                if tag.lower() not in {h.lower() for h in hashtags}:
+                    hashtags.append(tag)
+                    break
+        return f"{body}\n\n{CAPTION_CTA}\n\n{' '.join(hashtags)}"
+    return text
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    retry_signals = (
+        "503",
+        "429",
+        "unavailable",
+        "resource_exhausted",
+        "rate limit",
+        "rate_limit",
+        "overloaded",
+        "temporarily",
+        "timeout",
+        "timed out",
+    )
+    return any(signal in msg for signal in retry_signals)
+
+
+def is_not_found_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "404" in msg or "not_found" in msg or "not found" in msg
+
+
+def build_prompts(history: list[str], rejected_headlines: list[str]) -> tuple[str, str]:
+    ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    today_label = ist_now.strftime("%B %d, %Y")
+    avoid_list = (history + rejected_headlines)[-60:]
+    avoid_block = "\n".join(f"- {h}" for h in avoid_list) if avoid_list else "- (none yet)"
+
+    system_instruction = (
+        "You are the senior desk editor for FirstShorts (firstshorts.in | @firstshorts), "
+        "a crisp, factual, neutral India and World news briefing publication. "
+        "Always write strictly verified, neutral third-person journalism with zero hype, "
+        "zero clickbait, and zero fabricated statistics. "
+        "NEVER cover or mention CIBIL, credit scores, or CIBIL-related topics."
+    )
+
+    user_prompt = f"""Generate one fresh, high-interest Instagram news brief for {today_label}.
+
+Pick an important evergreen-accurate or major India/World news, economy, tech, space, trade, or policy development that does NOT duplicate any headline below.
+
+Strictly avoid these already-posted or rejected headlines:
+{avoid_block}
+
+Return ONLY valid JSON with keys: "headline", "summary", "caption".
+Rules:
+1. "headline": Punchy, clear, maximum 10 words. Must NOT mention "CIBIL".
+2. "summary": Crisp factual English, strictly between 55 and 70 words in neutral third-person tone (3 tight sentences, no bullet points, no emojis).
+3. "caption": Engaging Instagram caption summarizing the takeaway, ending with the exact line:
+{CAPTION_CTA}
+followed on the next line by exactly 8 relevant hashtags.
+4. Strictly NO mention of "CIBIL" anywhere in headline, summary, or caption."""
+
+    return system_instruction, user_prompt
+
+
+def generate_post_with_fallback(
+    client: genai.Client,
+    history: list[str],
+) -> PostPayload:
+    history_keys = {normalize_text(h) for h in history}
+    rejected_headlines: list[str] = []
+    last_error: Exception | None = None
+
+    for topic_attempt in range(1, 4):
+        system_instruction, user_prompt = build_prompts(history, rejected_headlines)
+
+        for model_name in MODELS:
+            for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+                try:
+                    print(
+                        f"[gemini] topic={topic_attempt}/3 model={model_name} "
+                        f"attempt={attempt}/{MAX_RETRIES_PER_MODEL}"
+                    )
+                    interaction = client.interactions.create(
+                        model=model_name,
+                        input=user_prompt,
+                        system_instruction=system_instruction,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": POST_JSON_SCHEMA,
+                        },
+                        store=False,
+                    )
+                    raw_text = extract_interaction_text(interaction)
+                    if not raw_text:
+                        raise ValueError(f"Empty output_text returned by {model_name}")
+
+                    payload = parse_post_payload(raw_text)
+                    payload.headline = " ".join(payload.headline.split())
+                    payload.summary = " ".join(payload.summary.split())
+                    payload.caption = normalize_caption(payload.caption)
+
+                    if contains_blocked_term(payload.headline, payload.summary, payload.caption):
+                        rejected_headlines.append(payload.headline)
+                        raise ValueError(f"Rejected blocked term (CIBIL) in: {payload.headline}")
+
+                    hl_words = count_words(payload.headline)
+                    if hl_words > 10:
+                        rejected_headlines.append(payload.headline)
+                        raise ValueError(f"Headline exceeds 10 words ({hl_words}): {payload.headline}")
+
+                    sum_words = count_words(payload.summary)
+                    if sum_words < 55 or sum_words > 70:
+                        rejected_headlines.append(payload.headline)
+                        raise ValueError(
+                            f"Summary word count out of 55-70 range ({sum_words} words)"
+                        )
+
+                    if normalize_text(payload.headline) in history_keys:
+                        rejected_headlines.append(payload.headline)
+                        raise ValueError(f"Duplicate headline rejected: {payload.headline}")
+
+                    print(
+                        f"[gemini] Success with {model_name} "
+                        f"(headline={hl_words}w, summary={sum_words}w)"
+                    )
+                    return payload
+
+                except Exception as exc:
+                    last_error = exc
+                    print(
+                        f"[gemini][error] model={model_name} "
+                        f"attempt={attempt}/{MAX_RETRIES_PER_MODEL} failed: {exc}",
+                        file=sys.stderr,
+                    )
+
+                    if isinstance(exc, ValueError) and any(
+                        tag in str(exc)
+                        for tag in ("CIBIL", "Duplicate headline", "exceeds 10 words", "55-70")
+                    ):
+                        break
+
+                    if is_not_found_error(exc):
+                        print(f"[gemini] 404 on {model_name}; moving to next model.")
+                        break
+
+                    if is_retryable_error(exc) and attempt < MAX_RETRIES_PER_MODEL:
+                        print(
+                            f"[gemini] Retryable error on {model_name}; "
+                            f"sleeping {RETRY_SLEEP_SECONDS}s..."
+                        )
+                        time.sleep(RETRY_SLEEP_SECONDS)
+                        continue
+
+                    break
+
+    raise RuntimeError(f"All Gemini models and retries failed. Last error: {last_error}")
+
+
+def wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+) -> list[str]:
     words = text.split()
+    if not words:
+        return []
     lines: list[str] = []
-    current = ""
-    for word in words:
-        trial = f"{current} {word}".strip()
-        bbox = draw.textbbox((0, 0), trial, font=font)
-        if bbox[2] - bbox[0] <= max_width:
-            current = trial
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
         else:
-            if current:
-                lines.append(current)
+            lines.append(current)
             current = word
-    if current:
-        lines.append(current)
+    lines.append(current)
     return lines
 
 
-def generate_post_payload(history: list[str]) -> dict:
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    chosen_category = random.choice(CATEGORIES)
-    avoid_lines = "\n".join(f"- {h}" for h in history[-25:]) if history else "- None"
+def render_card(payload: PostPayload, output_path: Path = CARD_PATH) -> Path:
+    bg_color = (11, 18, 32)
+    panel_color = (17, 28, 45)
+    accent_color = (59, 130, 246)
+    white = (248, 250, 252)
+    muted = (148, 163, 184)
+    body_color = (226, 232, 240)
+    border_color = (38, 56, 84)
 
-    system_rules = (
-        "You are the editor for FirstShorts (https://firstshorts.in | @firstshorts). "
-        "Return valid JSON only with keys: "
-        "'headline' (max 10 words, punchy), "
-        "'summary' (55 to 70 words, crisp factual English), and "
-        "'caption' (engaging Instagram caption ending with: "
-        "'Read 70-word updates in 5 languages at firstshorts.in (link in bio) ' "
-        "plus 8 relevant hashtags)."
-    )
-
-    prompt = (
-        f"Create 1 fresh, specific explainer post for Indian readers about: {chosen_category}.\n"
-        "Strictly pick a NEW topic. Do NOT write about CIBIL scores or repeat any of these "
-        f"already-posted headlines:\n{avoid_lines}"
-    )
-
-    last_err = None
-    for model_name in MODEL_CANDIDATES:
-        for attempt in range(2):
-            try:
-                print(f"Generating with {model_name} (attempt {attempt + 1})...")
-                interaction = client.interactions.create(
-                    model=model_name,
-                    input=prompt,
-                    system_instruction=system_rules,
-                    generation_config={
-                        "temperature": 0.9,
-                    },
-                )
-                raw = (interaction.output_text or "").strip()
-                raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-                payload = json.loads(raw)
-                headline = str(payload.get("headline", "")).strip()
-                summary = str(payload.get("summary", "")).strip()
-                caption = str(payload.get("caption", "")).strip()
-
-                if not headline or not summary:
-                    raise ValueError("Missing headline or summary in Gemini JSON response")
-                if is_cibil_or_duplicate(headline, history):
-                    raise ValueError(f"Duplicate or CIBIL headline rejected: {headline}")
-
-                if not caption:
-                    caption = (
-                        f"{headline}\n\n{summary}\n\n"
-                        "Read 70-word updates in 5 languages at firstshorts.in (link in bio) "
-                        "#FirstShorts #IndiaNews #Explainer #DailyBrief #BusinessNews #TechNews #Finance #CurrentAffairs"
-                    )
-
-                return {
-                    "category": chosen_category,
-                    "headline": headline,
-                    "summary": summary,
-                    "caption": caption,
-                }
-            except Exception as exc:
-                last_err = exc
-                print(f"Attempt failed on {model_name}: {exc}")
-                time.sleep(4 * (attempt + 1))
-
-    raise RuntimeError(f"All Gemini models failed: {last_err}")
-
-
-def render_card(category: str, headline: str, summary: str, out_path: str = "card.jpg") -> str:
-    width, height = 1080, 1350
-    img = Image.new("RGB", (width, height), color=(15, 23, 42))
+    img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), bg_color)
     draw = ImageDraw.Draw(img)
 
-    # Top brand accent bar (orange -> yellow -> red)
-    draw.rectangle([0, 0, 360, 16], fill=(249, 115, 22))
-    draw.rectangle([360, 0, 720, 16], fill=(250, 204, 21))
-    draw.rectangle([720, 0, 1080, 16], fill=(239, 68, 68))
+    # Subtle layered editorial frame
+    draw.rectangle((0, 0, CARD_WIDTH, 14), fill=accent_color)
+    draw.rounded_rectangle(
+        (56, 72, CARD_WIDTH - 56, CARD_HEIGHT - 72),
+        radius=36,
+        fill=panel_color,
+        outline=border_color,
+        width=2,
+    )
 
-    # Folded "1" ribbon badge
-    draw.rounded_rectangle([72, 72, 164, 164], radius=24, fill=(249, 115, 22))
-    badge_font = pick_font(78, bold=True)
-    draw.text((100, 76), "1", fill=(255, 255, 255), font=badge_font)
+    margin_x = 112
+    content_width = CARD_WIDTH - (margin_x * 2)
 
-    brand_font = pick_font(38, bold=True)
-    sub_font = pick_font(24, bold=False)
-    draw.text((190, 82), "FirstShorts", fill=(255, 255, 255), font=brand_font)
-    draw.text((190, 130), "firstshorts.in", fill=(148, 163, 184), font=sub_font)
+    ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    date_label = ist_now.strftime("%d %b %Y").upper()
 
-    # Category pill
-    cat_font = pick_font(26, bold=True)
-    draw.rounded_rectangle([72, 220, 460, 276], radius=16, fill=(30, 41, 59))
-    draw.text((96, 233), category.upper(), fill=(250, 204, 21), font=cat_font)
+    badge_font = ImageFont.truetype(BOLD_FONT_PATH, 26)
+    date_font = ImageFont.truetype(REGULAR_FONT_PATH, 24)
+    footer_brand_font = ImageFont.truetype(BOLD_FONT_PATH, 30)
+    footer_sub_font = ImageFont.truetype(REGULAR_FONT_PATH, 26)
+    tagline_font = ImageFont.truetype(REGULAR_FONT_PATH, 24)
 
-    # Headline
-    headline_font = pick_font(58, bold=True)
-    headline_lines = wrap_text(draw, headline, headline_font, width - 144)
-    y = 330
-    for line in headline_lines[:5]:
-        draw.text((72, y), line, fill=(255, 255, 255), font=headline_font)
-        y += 74
+    # Top header badge + date
+    brand_text = "FIRSTSHORTS"
+    badge_bbox = draw.textbbox((0, 0), brand_text, font=badge_font)
+    badge_w = (badge_bbox[2] - badge_bbox[0]) + 40
+    badge_h = 52
+    draw.rounded_rectangle(
+        (margin_x, 128, margin_x + badge_w, 128 + badge_h),
+        radius=12,
+        fill=accent_color,
+    )
+    draw.text((margin_x + 20, 139), brand_text, font=badge_font, fill=white)
 
-    # Divider
-    y += 28
-    draw.line([72, y, width - 72, y], fill=(51, 65, 85), width=3)
-    y += 46
+    date_bbox = draw.textbbox((0, 0), date_label, font=date_font)
+    date_w = date_bbox[2] - date_bbox[0]
+    draw.text(
+        (CARD_WIDTH - margin_x - date_w, 140),
+        date_label,
+        font=date_font,
+        fill=muted,
+    )
 
-    # Summary
-    summary_font = pick_font(38, bold=False)
-    summary_lines = wrap_text(draw, summary, summary_font, width - 144)
-    for line in summary_lines[:10]:
-        draw.text((72, y), line, fill=(226, 232, 240), font=summary_font)
-        y += 54
+    # Thin divider
+    draw.rectangle((margin_x, 214, CARD_WIDTH - margin_x, 216), fill=border_color)
 
-    # Footer
-    draw.line([72, height - 140, width - 72, height - 140], fill=(51, 65, 85), width=2)
-    footer_font = pick_font(28, bold=True)
-    draw.text((72, height - 102), "@firstshorts  •  70-Word Daily Briefs", fill=(251, 146, 60), font=footer_font)
+    # Dynamic headline sizing to fit cleanly without clipping
+    y = 264
+    headline_font = ImageFont.truetype(BOLD_FONT_PATH, 66)
+    headline_lines: list[str] = []
+    for size in (66, 60, 54, 48):
+        headline_font = ImageFont.truetype(BOLD_FONT_PATH, size)
+        headline_lines = wrap_text(draw, payload.headline, headline_font, content_width)
+        if len(headline_lines) <= 4:
+            break
 
-    img.save(out_path, format="JPEG", quality=92)
-    return out_path
+    headline_line_h = int(headline_font.size * 1.24)
+    for line in headline_lines:
+        draw.text((margin_x, y), line, font=headline_font, fill=white)
+        y += headline_line_h
+
+    # Accent underline bar under headline
+    y += 26
+    draw.rounded_rectangle((margin_x, y, margin_x + 128, y + 8), radius=4, fill=accent_color)
+    y += 48
+
+    # Dynamic summary sizing to sit cleanly above footer
+    max_summary_bottom = CARD_HEIGHT - 220
+    summary_font = ImageFont.truetype(REGULAR_FONT_PATH, 38)
+    summary_lines: list[str] = []
+    for size in (38, 35, 32, 30):
+        summary_font = ImageFont.truetype(REGULAR_FONT_PATH, size)
+        summary_lines = wrap_text(draw, payload.summary, summary_font, content_width)
+        total_h = len(summary_lines) * int(size * 1.48)
+        if y + total_h <= max_summary_bottom:
+            break
+
+    summary_line_h = int(summary_font.size * 1.48)
+    for line in summary_lines:
+        draw.text((margin_x, y), line, font=summary_font, fill=body_color)
+        y += summary_line_h
+
+    # Footer bar
+    footer_top = CARD_HEIGHT - 196
+    draw.rectangle((margin_x, footer_top, CARD_WIDTH - margin_x, footer_top + 2), fill=border_color)
+
+    draw.text((margin_x, footer_top + 28), "firstshorts.in  |  @firstshorts", font=footer_brand_font, fill=white)
+    draw.text((margin_x, footer_top + 72), "Facts First. News in Brief.", font=tagline_font, fill=muted)
+
+    pill_text = "NEWS BRIEF"
+    pill_bbox = draw.textbbox((0, 0), pill_text, font=footer_sub_font)
+    pill_w = (pill_bbox[2] - pill_bbox[0]) + 34
+    draw.rounded_rectangle(
+        (CARD_WIDTH - margin_x - pill_w, footer_top + 36, CARD_WIDTH - margin_x, footer_top + 86),
+        radius=10,
+        outline=accent_color,
+        width=2,
+    )
+    draw.text(
+        (CARD_WIDTH - margin_x - pill_w + 17, footer_top + 46),
+        pill_text,
+        font=footer_sub_font,
+        fill=accent_color,
+    )
+
+    img.save(output_path, format="JPEG", quality=92, optimize=True)
+    print(f"[card] Saved {output_path} ({output_path.stat().st_size} bytes)")
+    return output_path
 
 
-def upload_to_cloudinary(image_path: str) -> str:
-    url = f"[https://api.cloudinary.com/v1_1/](https://api.cloudinary.com/v1_1/){CLOUDINARY_CLOUD}/image/upload"
-    with open(image_path, "rb") as f:
-        resp = requests.post(
+def upload_to_cloudinary(image_path: Path, cloud_name: str, upload_preset: str) -> str:
+    url = f"https://api.cloudinary.com/v1_1/{cloud_name}/image/upload"
+    with image_path.open("rb") as f:
+        response = requests.post(
             url,
-            files={"file": f},
-            data={"upload_preset": CLOUDINARY_PRESET},
+            data={"upload_preset": upload_preset},
+            files={"file": (image_path.name, f, "image/jpeg")},
             timeout=60,
         )
-    resp.raise_for_status()
-    data = resp.json()
-    secure_url = data.get("secure_url")
+    if not response.ok:
+        raise RuntimeError(f"Cloudinary upload failed ({response.status_code}): {response.text}")
+    secure_url = response.json().get("secure_url")
     if not secure_url:
-        raise RuntimeError(f"Cloudinary upload missing secure_url: {data}")
-    return secure_url
+        raise RuntimeError(f"Cloudinary response missing secure_url: {response.text}")
+    print(f"[cloudinary] Uploaded image: {secure_url}")
+    return str(secure_url)
 
 
-def publish_to_instagram(image_url: str, caption: str) -> str:
+def publish_to_instagram(
+    ig_user_id: str,
+    access_token: str,
+    image_url: str,
+    caption: str,
+) -> str:
+    base = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{ig_user_id}"
+
     create_resp = requests.post(
-        f"{GRAPH_BASE}/{IG_USER_ID}/media",
-        headers=IG_HEADERS,
+        f"{base}/media",
         data={
             "image_url": image_url,
             "caption": caption,
+            "access_token": access_token,
         },
         timeout=60,
     )
-    create_resp.raise_for_status()
-    creation_id = create_resp.json()["id"]
+    if not create_resp.ok:
+        raise RuntimeError(
+            f"Instagram /media creation failed ({create_resp.status_code}): {create_resp.text}"
+        )
+    creation_id = create_resp.json().get("id")
+    if not creation_id:
+        raise RuntimeError(f"Instagram /media response missing id: {create_resp.text}")
+    print(f"[instagram] Media container created: {creation_id}")
 
-    # Brief wait for media container processing
-    time.sleep(8)
+    print(f"[instagram] Waiting {INSTAGRAM_PUBLISH_WAIT_SECONDS}s before publish...")
+    time.sleep(INSTAGRAM_PUBLISH_WAIT_SECONDS)
 
     publish_resp = requests.post(
-        f"{GRAPH_BASE}/{IG_USER_ID}/media_publish",
-        headers=IG_HEADERS,
-        data={"creation_id": creation_id},
+        f"{base}/media_publish",
+        data={
+            "creation_id": creation_id,
+            "access_token": access_token,
+        },
         timeout=60,
     )
-    publish_resp.raise_for_status()
-    return publish_resp.json().get("id", creation_id)
+    if not publish_resp.ok:
+        raise RuntimeError(
+            f"Instagram /media_publish failed ({publish_resp.status_code}): {publish_resp.text}"
+        )
+    post_id = publish_resp.json().get("id", "")
+    print(f"[instagram] Published successfully! Post ID: {post_id}")
+    return str(post_id)
 
 
-def main() -> None:
-    history = load_history(HISTORY_FILE)
-    payload = generate_post_payload(history)
-    print(f"Selected topic [{payload['category']}]: {payload['headline']}")
+def main() -> int:
+    env = get_required_env()
+    history = load_history()
 
-    card_path = render_card(payload["category"], payload["headline"], payload["summary"])
-    image_url = upload_to_cloudinary(card_path)
-    print(f"Uploaded card: {image_url}")
+    client = genai.Client(api_key=env["GEMINI_API_KEY"])
+    payload = generate_post_with_fallback(client, history)
 
-    media_id = publish_to_instagram(image_url, payload["caption"])
-    print(f"Published to Instagram: {media_id}")
-
-    history.append(payload["headline"])
-    save_history(HISTORY_FILE, history)
-    print(f"Saved headline to {HISTORY_FILE}")
+    render_card(payload, CARD_PATH)
+    image_url = upload_to_cloudinary(
+        CARD_PATH,
+        env["CLOUDINARY_CLOUD"],
+        env["CLOUDINARY_PRESET"],
+    )
+    publish_to_instagram(
+        env["IG_USER_ID"],
+        env["IG_ACCESS_TOKEN"],
+        image_url,
+        payload.caption,
+    )
+    save_history(history, payload.headline)
+    print(f"[done] Posted and saved to {HISTORY_FILE}: {payload.headline}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"[fatal] {exc}", file=sys.stderr)
+        raise SystemExit(1)
